@@ -4,7 +4,7 @@ from typing import Optional, List
 
 class TransactionBase(BaseModel):
     amount: float
-    merchant: str
+    merchant: Optional[str] = ""
     raw_description: str
     transaction_type: str
     payment_method: str

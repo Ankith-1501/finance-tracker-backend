@@ -3,7 +3,7 @@ import requests
 import pandas as pd
 import time
 
-API_URL = "http://localhost:8000"
+API_URL = "https://finance-tracker-backend-o8sd.onrender.com"
 
 def seed_patterns():
     with open("d:\\Finace_tracker\\data\\merchant_patterns.json", "r") as f:

@@ -33,12 +33,12 @@ class Transaction(Base):
     user_id = Column(Integer, ForeignKey("users.id"))
     account_id = Column(Integer, ForeignKey("accounts.id"))
     amount = Column(Float)
-    merchant = Column(String)
+    merchant = Column(String, index=True)
     raw_description = Column(String)
-    category_id = Column(Integer, ForeignKey("categories.id"))
+    category_id = Column(Integer, ForeignKey("categories.id"), index=True)
     transaction_type = Column(String) # expense, income, refund, transfer, emi
     payment_method = Column(String)
-    date = Column(DateTime)
+    date = Column(DateTime, index=True)
     notes = Column(String, nullable=True)
     
     account = relationship("Account", back_populates="transactions")

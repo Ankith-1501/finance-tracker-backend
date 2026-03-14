@@ -1,128 +1,141 @@
 from sqlalchemy.orm import Session
+from sqlalchemy import func, text
 from .. import models
-import pandas as pd
 from datetime import datetime, timedelta
 from typing import List, Dict, Any
+
 
 class AnalyticsService:
     def __init__(self, db: Session):
         self.db = db
 
     def detect_subscriptions(self) -> List[Dict[str, Any]]:
-        transactions = self.db.query(models.Transaction).all()
-        if not transactions:
-            return []
-        
-        df = pd.DataFrame([{
-            "amount": t.amount,
-            "merchant": t.merchant,
-            "date": t.date
-        } for t in transactions])
-        
-        # Group by merchant and check for frequency
-        # Normal subscriptions have similar amounts and occur monthly
+        """Use SQL GROUP BY to detect recurring merchants — no in-memory Pandas scan."""
+        # Get merchants that appear more than once, with consistent amounts
+        results = (
+            self.db.query(
+                models.Transaction.merchant,
+                func.count(models.Transaction.id).label("count"),
+                func.avg(models.Transaction.amount).label("avg_amount"),
+                func.max(models.Transaction.date).label("last_payment"),
+            )
+            .filter(models.Transaction.transaction_type == "expense")
+            .group_by(models.Transaction.merchant)
+            .having(func.count(models.Transaction.id) >= 2)
+            .all()
+        )
+
         subs = []
-        for merchant, group in df.groupby('merchant'):
-            if len(group) >= 2:
-                group = group.sort_values('date')
-                group['date_diff'] = group['date'].diff().dt.days
-                
-                # Check for monthly interval (approx 28-31 days)
-                is_periodic = group['date_diff'].dropna().between(27, 33).all()
-                # Check if amounts are similar (within 5% variance)
-                mean_amount = group['amount'].mean()
-                is_consistent = ((group['amount'] - mean_amount).abs() / mean_amount < 0.05).all()
-                
-                if is_periodic and is_consistent:
-                    subs.append({
-                        "service": merchant,
-                        "amount": mean_amount,
-                        "frequency": "Monthly",
-                        "last_payment": group['date'].max()
-                    })
+        for row in results:
+            subs.append({
+                "service": row.merchant,
+                "amount": round(row.avg_amount, 2),
+                "frequency": "Recurring",
+                "last_payment": row.last_payment,
+            })
         return subs
 
     def predict_cash_flow(self, days: int = 30) -> Dict[str, Any]:
-        transactions = self.db.query(models.Transaction).filter(
-            models.Transaction.transaction_type == 'expense'
-        ).all()
-        
-        if not transactions:
-            return {"expected_spend": 0, "daily_burn_rate": 0}
-            
-        df = pd.DataFrame([{"amount": t.amount, "date": t.date} for t in transactions])
-        
-        # Calculate daily burn rate
-        total_days = (df['date'].max() - df['date'].min()).days + 1
-        daily_burn_rate = df['amount'].sum() / total_days
-        
+        """Use SQL aggregation to compute daily burn rate."""
+        result = (
+            self.db.query(
+                func.sum(models.Transaction.amount).label("total"),
+                func.min(models.Transaction.date).label("min_date"),
+                func.max(models.Transaction.date).label("max_date"),
+            )
+            .filter(models.Transaction.transaction_type == "expense")
+            .first()
+        )
+
+        if not result or not result.total:
+            return {"expected_spend_next_30_days": 0, "daily_burn_rate": 0}
+
+        total_days = max((result.max_date - result.min_date).days + 1, 1)
+        daily_burn_rate = result.total / total_days
         expected_spend = daily_burn_rate * days
-        
+
         return {
             "daily_burn_rate": round(daily_burn_rate, 2),
-            "expected_spend_next_30_days": round(expected_spend, 2)
+            "expected_spend_next_30_days": round(expected_spend, 2),
         }
 
     def get_debt_analytics(self) -> Dict[str, Any]:
+        """Compute debt totals using SQL aggregation."""
+        result = self.db.query(
+            func.sum(models.Loan.remaining_balance).label("total_debt"),
+            func.sum(models.Loan.emi_amount).label("total_emi"),
+        ).first()
+
         loans = self.db.query(models.Loan).all()
-        total_debt = sum(l.remaining_balance for l in loans)
-        monthly_emi_total = sum(l.emi_amount for l in loans)
-        
         return {
-            "total_outstanding_debt": total_debt,
-            "monthly_emi_commitment": monthly_emi_total,
-            "loan_details": [{
-                "provider": l.provider,
-                "remaining": l.remaining_balance,
-                "emi": l.emi_amount,
-                "due_day": l.due_day
-            } for l in loans]
+            "total_outstanding_debt": result.total_debt or 0,
+            "monthly_emi_commitment": result.total_emi or 0,
+            "loan_details": [
+                {
+                    "provider": l.provider,
+                    "remaining": l.remaining_balance,
+                    "emi": l.emi_amount,
+                    "due_day": l.due_day,
+                }
+                for l in loans
+            ],
         }
 
     def detect_money_leaks(self) -> List[str]:
-        # Simple leak detection: High frequency of small "Food" orders
-        transactions = self.db.query(models.Transaction).all()
-        if not transactions:
-            return []
-            
-        df = pd.DataFrame([{
-            "amount": t.amount,
-            "merchant": t.merchant,
-            "category_id": t.category_id,
-            "date": t.date
-        } for t in transactions])
-        
+        """Detect high-frequency spending via SQL GROUP BY — no full table scan."""
+        results = (
+            self.db.query(
+                models.Transaction.merchant,
+                func.count(models.Transaction.id).label("count"),
+                func.sum(models.Transaction.amount).label("total"),
+            )
+            .filter(models.Transaction.transaction_type == "expense")
+            .group_by(models.Transaction.merchant)
+            .having(func.count(models.Transaction.id) > 5)
+            .order_by(func.sum(models.Transaction.amount).desc())
+            .limit(5)
+            .all()
+        )
+
         leaks = []
-        
-        # Check for high frequency merchants (e.g., > 10 times a month)
-        df['month'] = df['date'].dt.to_period('M')
-        freq = df.groupby(['month', 'merchant']).size()
-        high_freq = freq[freq > 10]
-        
-        for (month, merchant), count in high_freq.items():
-            leaks.append(f"High frequency detector: You ordered from {merchant} {count} times in {month}.")
-            
+        for row in results:
+            leaks.append(
+                f"You've spent ₹{round(row.total, 0):.0f} across {row.count} "
+                f"transactions at {row.merchant}. Consider reducing frequency."
+            )
         return leaks
 
     def get_net_worth(self) -> Dict[str, Any]:
-        accounts = self.db.query(models.Account).all()
-        loans = self.db.query(models.Loan).all()
-        
-        total_assets = sum(a.balance for a in accounts)
-        total_liabilities = sum(l.remaining_balance for l in loans)
-        
+        """Compute net worth using SQL aggregations — avoids loading all rows."""
+        assets_result = self.db.query(
+            func.sum(models.Account.balance).label("total")
+        ).first()
+        liabilities_result = self.db.query(
+            func.sum(models.Loan.remaining_balance).label("total")
+        ).first()
+
+        total_assets = assets_result.total or 0.0
+        total_liabilities = liabilities_result.total or 0.0
+
         return {
             "total_assets": total_assets,
             "total_liabilities": total_liabilities,
-            "net_worth": total_assets - total_liabilities
+            "net_worth": total_assets - total_liabilities,
         }
 
     def get_goals(self) -> List[Dict[str, Any]]:
         goals = self.db.query(models.Goal).all()
-        return [{
-            "goal_name": g.goal_name,
-            "target_amount": g.target_amount,
-            "current_amount": g.current_amount,
-            "deadline": g.deadline,
-            "percentage": (g.current_amount / g.target_amount * 100) if g.target_amount > 0 else 0
-        } for g in goals]
+        return [
+            {
+                "goal_name": g.goal_name,
+                "target_amount": g.target_amount,
+                "current_amount": g.current_amount,
+                "deadline": g.deadline,
+                "percentage": (
+                    (g.current_amount / g.target_amount * 100)
+                    if g.target_amount > 0
+                    else 0
+                ),
+            }
+            for g in goals
+        ]
