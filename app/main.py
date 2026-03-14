@@ -219,3 +219,12 @@ def export_csv(db: Session = Depends(get_db)):
     )
     response.headers["Content-Disposition"] = "attachment; filename=transactions.csv"
     return response
+
+@app.post("/clear-all-data/")
+def clear_all_data(db: Session = Depends(get_db)):
+    db.query(models.Transaction).delete()
+    db.query(models.Loan).delete()
+    db.query(models.Goal).delete()
+    db.query(models.Account).delete()
+    db.commit()
+    return {"message": "All data cleared successfully. Database is now fresh."}
